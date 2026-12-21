@@ -1,0 +1,55 @@
+{
+  "openapi": "3.0.1",
+  "info": {
+    "title": "App Risk Analyzer API",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://foundry-app-risk-api-2026.azurewebsites.net/api"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "functionKey": {
+        "type": "apiKey",
+        "name": "x-functions-key",
+        "in": "header"
+      }
+    }
+  },
+  "security": [
+    {
+      "functionKey": []
+    }
+  ],
+  "paths": {
+    "/getapplicationrisk": {
+      "post": {
+        "operationId": "get_application_risk",
+        "summary": "Retrieves Microsoft Entra ID application registration details and evaluates security risk.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "Optional display name prefix to filter app registrations."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Risk assessment results."
+          }
+        }
+      }
+    }
+  }
+}

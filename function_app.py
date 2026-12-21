@@ -1,0 +1,185 @@
+import azure.functions as func
+import logging
+import json
+import requests
+from datetime import datetime, timezone
+from azure.identity import DefaultAzureCredential
+
+app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
+
+def get_graph_headers():
+    # Uses System-Assigned Managed Identity in Azure, local.settings.json locally
+    credential = DefaultAzureCredential()
+    token = credential.get_token("https://graph.microsoft.com/.default")
+    return {
+        "Authorization": f"Bearer {token.token}",
+        "Content-Type": "application/json"
+    }
+
+import uuid
+from azure.data.tables import TableServiceClient
+
+def log_risk_scan(results):
+    try:
+        credential = DefaultAzureCredential()
+        table_service = TableServiceClient(
+            endpoint="https://foundrydlproject.table.core.windows.net",
+            credential=credential
+        )
+        table_client = table_service.create_table_if_not_exists(table_name="AppRiskAuditLog")
+
+        for item in results:
+            entity = {
+                "PartitionKey": item["riskLevel"],
+                "RowKey": f"{item['appId']}_{uuid.uuid4().hex[:8]}",
+                "DisplayName": item["displayName"],
+                "AppId": item["appId"],
+                "RiskScore": item["riskScore"],
+                "RiskLevel": item["riskLevel"],
+                "OwnerCount": item["ownerCount"] if item["ownerCount"] is not None else -1,
+                "Findings": "; ".join(item["findings"]),
+                "ScannedAtUtc": datetime.now(timezone.utc).isoformat()
+            }
+            table_client.upsert_entity(entity)
+    except Exception as e:
+        logging.warning(f"Audit log write skipped/failed: {e}")
+
+def evaluate_app_risk(app_obj, headers):
+    now = datetime.now(timezone.utc)
+    findings = []
+    risk_score = 0
+
+    app_id = app_obj.get("id")
+    display_name = app_obj.get("displayName", "Unknown")
+    audience = app_obj.get("signInAudience", "Unknown")
+    passwords = app_obj.get("passwordCredentials", [])
+    certs = app_obj.get("keyCredentials", [])
+
+    # 1. Check multi-tenant audience
+    if audience in ("AzureADMultipleOrgs", "AzureADandPersonalMicrosoftAccount", "PersonalMicrosoftAccount"):
+        findings.append(f"Broad sign-in audience detected: {audience}")
+        risk_score += 2
+
+    # 2. Check secret (passwordCredentials) expiry & lifetime
+    expired_secrets = 0
+    expiring_soon_secrets = 0
+    long_lived_secrets = 0
+
+    for cred in passwords:
+        end_str = cred.get("endDateTime")
+        start_str = cred.get("startDateTime")
+        if end_str:
+            end_dt = datetime.fromisoformat(end_str.replace("Z", "+00:00"))
+            days_left = (end_dt - now).days
+            if days_left < 0:
+                expired_secrets += 1
+                findings.append(f"Expired client secret (ended {end_dt.strftime('%Y-%m-%d')})")
+                risk_score += 3
+            elif days_left <= 30:
+                expiring_soon_secrets += 1
+                findings.append(f"Client secret expiring soon ({days_left} days left)")
+                risk_score += 2
+
+        if start_str and end_str:
+            start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
+            end_dt = datetime.fromisoformat(end_str.replace("Z", "+00:00"))
+            if (end_dt - start_dt).days > 180:
+                long_lived_secrets += 1
+                findings.append(f"Long-lived client secret (>180 days lifetime)")
+                risk_score += 1
+
+    # 3. Check multiple active secrets
+    if len(passwords) > 1:
+        findings.append(f"Multiple client secrets configured ({len(passwords)} total)")
+        risk_score += 1
+
+    # 4. Check certificate expiry
+    for cert in certs:
+        end_str = cert.get("endDateTime")
+        if end_str:
+            end_dt = datetime.fromisoformat(end_str.replace("Z", "+00:00"))
+            if (end_dt - now).days < 0:
+                findings.append(f"Expired certificate (ended {end_dt.strftime('%Y-%m-%d')})")
+                risk_score += 3
+
+    # 5. Check application owners (Orphaned app detection)
+    owner_count = None
+    owners_url = f"https://graph.microsoft.com/v1.0/applications/{app_id}/owners?$select=id,displayName,userPrincipalName"
+    owner_resp = requests.get(owners_url, headers=headers, timeout=15)
+    if owner_resp.status_code == 200:
+        owners = owner_resp.json().get("value", [])
+        owner_count = len(owners)
+        if owner_count == 0:
+            findings.append("Orphaned application: No owners assigned")
+            risk_score += 2
+    else:
+        findings.append(f"Could not verify owners (HTTP {owner_resp.status_code})")
+
+    # Calculate final risk level
+    if risk_score >= 5 or expired_secrets > 0:
+        risk_level = "CRITICAL"
+    elif risk_score >= 3:
+        risk_level = "HIGH"
+    elif risk_score >= 1:
+        risk_level = "MEDIUM"
+    else:
+        risk_level = "LOW"
+
+    return {
+        "displayName": display_name,
+        "appId": app_obj.get("appId"),
+        "signInAudience": audience,
+        "secretCount": len(passwords),
+        "certificateCount": len(certs),
+        "ownerCount": owner_count,
+        "riskScore": risk_score,
+        "riskLevel": risk_level,
+        "findings": findings if findings else ["No security issues detected"]
+    }
+
+@app.route(route="GetApplicationRisk", methods=["POST"])
+def get_application_risk(req: func.HttpRequest) -> func.HttpResponse:
+    logging.info("GetApplicationRisk triggered.")
+
+    try:
+        body = req.get_json()
+        app_name = body.get("appName", "")
+    except ValueError:
+        app_name = ""
+
+    try:
+        headers = get_graph_headers()
+        url = (
+            "https://graph.microsoft.com/v1.0/applications"
+            "?$select=id,appId,displayName,passwordCredentials,keyCredentials,signInAudience"
+        )
+        if app_name:
+            safe_name = app_name.replace("'", "''")
+            url += f"&$filter=startswith(displayName,'{safe_name}')"
+
+        resp = requests.get(url, headers=headers, timeout=30)
+        if resp.status_code != 200:
+            return func.HttpResponse(
+                json.dumps({"error": resp.text}),
+                status_code=resp.status_code,
+                mimetype="application/json"
+            )
+
+        apps = resp.json().get("value", [])
+        results = [evaluate_app_risk(a, headers) for a in apps]
+
+        results = [evaluate_app_risk(a, headers) for a in apps]
+        log_risk_scan(results)
+
+        return func.HttpResponse(
+            json.dumps({"applications": results, "totalEvaluated": len(results)}),
+            status_code=200,
+            mimetype="application/json"
+        )
+    except Exception as e:
+        logging.error(str(e))
+        return func.HttpResponse(
+            json.dumps({"error": str(e)}),
+            status_code=500,
+            mimetype="application/json"
+        )
