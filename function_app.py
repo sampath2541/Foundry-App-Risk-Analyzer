@@ -4,6 +4,8 @@ import json
 import requests
 from datetime import datetime, timezone
 from azure.identity import DefaultAzureCredential
+import struct
+import pyodbc
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
@@ -43,6 +45,65 @@ def log_risk_scan(results):
             table_client.upsert_entity(entity)
     except Exception as e:
         logging.warning(f"Audit log write skipped/failed: {e}")
+
+
+SQL_SERVER = "foundry-risk-sql-2026.database.windows.net"
+SQL_DATABASE = "GovernanceRiskDB"
+
+def get_sql_connection():
+    credential = DefaultAzureCredential()
+    # Acquire an Entra ID access token specifically for Azure SQL
+    token_bytes = credential.get_token("https://database.windows.net/.default").token.encode("utf-16-le")
+    token_struct = struct.pack(f"<I{len(token_bytes)}s", len(token_bytes), token_bytes)
+    SQL_COPT_SS_ACCESS_TOKEN = 1256
+
+    conn_str = (
+        "DRIVER={ODBC Driver 18 for SQL Server};"
+        f"SERVER={SQL_SERVER};"
+        f"DATABASE={SQL_DATABASE};"
+        "Encrypt=yes;TrustServerCertificate=no;Connection Timeout=30;"
+    )
+    return pyodbc.connect(conn_str, attrs_before={SQL_COPT_SS_ACCESS_TOKEN: token_struct})
+
+def log_to_sql(results):
+    try:
+        with get_sql_connection() as conn:
+            cursor = conn.cursor()
+            for item in results:
+                app_id = item["appId"]
+
+                # 1. Upsert into dbo.Applications
+                cursor.execute("""
+                    MERGE dbo.Applications AS target
+                    USING (SELECT ? AS AppId, ? AS DisplayName, ? AS SignInAudience) AS src
+                    ON target.AppId = src.AppId
+                    WHEN MATCHED THEN
+                        UPDATE SET DisplayName = src.DisplayName,
+                                   SignInAudience = src.SignInAudience,
+                                   LastScannedUtc = SYSUTCDATETIME()
+                    WHEN NOT MATCHED THEN
+                        INSERT (AppId, DisplayName, SignInAudience)
+                        VALUES (src.AppId, src.DisplayName, src.SignInAudience);
+                """, app_id, item["displayName"], item["signInAudience"])
+
+                # 2. Insert into dbo.RiskScans and capture the new ScanId
+                cursor.execute("""
+                    INSERT INTO dbo.RiskScans (AppId, RiskScore, RiskLevel, SecretCount, CertificateCount, OwnerCount)
+                    OUTPUT INSERTED.ScanId
+                    VALUES (?, ?, ?, ?, ?, ?);
+                """, app_id, item["riskScore"], item["riskLevel"], item["secretCount"], item["certificateCount"], item["ownerCount"])
+                scan_id = cursor.fetchone()[0]
+
+                # 3. Insert each finding into dbo.ScanFindings
+                for finding in item["findings"]:
+                    cursor.execute("""
+                        INSERT INTO dbo.ScanFindings (ScanId, FindingText)
+                        VALUES (?, ?);
+                    """, scan_id, finding[:1000])
+
+            conn.commit()
+    except Exception as e:
+        logging.warning(f"Azure SQL audit write skipped/failed: {e}")
 
 def evaluate_app_risk(app_obj, headers):
     now = datetime.now(timezone.utc)
@@ -170,6 +231,7 @@ def get_application_risk(req: func.HttpRequest) -> func.HttpResponse:
 
         results = [evaluate_app_risk(a, headers) for a in apps]
         log_risk_scan(results)
+        log_to_sql(results)
 
         return func.HttpResponse(
             json.dumps({"applications": results, "totalEvaluated": len(results)}),
