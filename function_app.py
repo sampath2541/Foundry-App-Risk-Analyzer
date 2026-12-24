@@ -50,9 +50,10 @@ def log_risk_scan(results):
 SQL_SERVER = "foundry-risk-sql-2026.database.windows.net"
 SQL_DATABASE = "GovernanceRiskDB"
 
-def get_sql_connection():
+import time
+
+def get_sql_connection(retries=2, delay=10):
     credential = DefaultAzureCredential()
-    # Acquire an Entra ID access token specifically for Azure SQL
     token_bytes = credential.get_token("https://database.windows.net/.default").token.encode("utf-16-le")
     token_struct = struct.pack(f"<I{len(token_bytes)}s", len(token_bytes), token_bytes)
     SQL_COPT_SS_ACCESS_TOKEN = 1256
@@ -61,9 +62,18 @@ def get_sql_connection():
         "DRIVER={ODBC Driver 18 for SQL Server};"
         f"SERVER={SQL_SERVER};"
         f"DATABASE={SQL_DATABASE};"
-        "Encrypt=yes;TrustServerCertificate=no;Connection Timeout=30;"
+        "Encrypt=yes;TrustServerCertificate=no;Connection Timeout=60;"
     )
-    return pyodbc.connect(conn_str, attrs_before={SQL_COPT_SS_ACCESS_TOKEN: token_struct})
+
+    for attempt in range(retries + 1):
+        try:
+            return pyodbc.connect(conn_str, attrs_before={SQL_COPT_SS_ACCESS_TOKEN: token_struct})
+        except pyodbc.OperationalError as e:
+            if "HYT00" in str(e) and attempt < retries:
+                logging.warning(f"SQL database waking up (attempt {attempt + 1}), retrying in {delay}s...")
+                time.sleep(delay)
+            else:
+                raise
 
 def log_to_sql(results):
     try:
