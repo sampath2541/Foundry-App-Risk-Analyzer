@@ -245,3 +245,106 @@ def get_application_risk(req: func.HttpRequest) -> func.HttpResponse:
             status_code=500,
             mimetype="application/json"
         )
+
+@app.route(route="GetRiskHistory", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
+def get_risk_history(req: func.HttpRequest) -> func.HttpResponse:
+    logging.info("GetRiskHistory triggered.")
+    try:
+        body = req.get_json() if req.get_body() else {}
+    except ValueError:
+        body = {}
+
+    app_name = (body.get("appName") or "").strip()
+    try:
+        limit = int(body.get("limit", 10))
+        limit = max(1, min(limit, 50))
+    except (ValueError, TypeError):
+        limit = 10
+
+    try:
+        with get_sql_connection() as conn:
+            cursor = conn.cursor()
+
+            if app_name:
+                query = """
+                    SELECT TOP (?)
+                        a.AppId,
+                        a.DisplayName,
+                        s.ScanId,
+                        s.RiskScore,
+                        s.RiskLevel,
+                        s.SecretCount,
+                        s.CertificateCount,
+                        s.OwnerCount,
+                        s.ScannedAtUtc
+                    FROM dbo.RiskScans s
+                    JOIN dbo.Applications a ON s.AppId = a.AppId
+                    WHERE LOWER(a.DisplayName) LIKE LOWER(?)
+                    ORDER BY s.ScannedAtUtc DESC;
+                """
+                cursor.execute(query, limit, f"%{app_name}%")
+            else:
+                query = """
+                    SELECT TOP (?)
+                        a.AppId,
+                        a.DisplayName,
+                        s.ScanId,
+                        s.RiskScore,
+                        s.RiskLevel,
+                        s.SecretCount,
+                        s.CertificateCount,
+                        s.OwnerCount,
+                        s.ScannedAtUtc
+                    FROM dbo.RiskScans s
+                    JOIN dbo.Applications a ON s.AppId = a.AppId
+                    ORDER BY s.ScannedAtUtc DESC;
+                """
+                cursor.execute(query, limit)
+
+            rows = cursor.fetchall()
+            if not rows:
+                return func.HttpResponse(
+                    json.dumps({
+                        "status": "NOT_FOUND",
+                        "query": app_name or "ALL",
+                        "message": "No historical scan records matched this query in GovernanceRiskDB."
+                    }),
+                    mimetype="application/json",
+                    status_code=200
+                )
+
+            history = []
+            for r in rows:
+                scan_id = r.ScanId
+                cursor.execute(
+                    "SELECT FindingText FROM dbo.ScanFindings WHERE ScanId = ?;",
+                    scan_id
+                )
+                findings = [f.FindingText for f in cursor.fetchall()]
+
+                history.append({
+                    "appId": str(r.AppId),
+                    "displayName": r.DisplayName,
+                    "scanId": scan_id,
+                    "riskScore": r.RiskScore,
+                    "riskLevel": r.RiskLevel,
+                    "secretCount": r.SecretCount,
+                    "certificateCount": r.CertificateCount,
+                    "ownerCount": r.OwnerCount,
+                    "scannedAtUtc": r.ScannedAtUtc.isoformat() if r.ScannedAtUtc else None,
+                    "findings": findings
+                })
+
+            return func.HttpResponse(
+                json.dumps({"status": "OK", "count": len(history), "history": history}),
+                mimetype="application/json",
+                status_code=200
+            )
+
+    except Exception as e:
+        logging.error(f"GetRiskHistory SQL query failed: {e}")
+        return func.HttpResponse(
+            json.dumps({"status": "ERROR", "message": "Failed to query GovernanceRiskDB."}),
+            mimetype="application/json",
+            status_code=500
+        )

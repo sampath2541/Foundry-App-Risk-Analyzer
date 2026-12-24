@@ -50,6 +50,45 @@
           }
         }
       }
+    },
+    "/api/GetRiskHistory": {
+      "post": {
+        "operationId": "GetRiskHistory",
+        "summary": "Retrieve historical risk scan records from Azure SQL",
+        "description": "Use ONLY when the user asks about past scans, historical risk scores, trends, or changes over time. Do NOT use for live tenant scans (use GetApplicationRisk instead) or general NIST definitions (use Azure AI Search).",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "appName": {
+                    "type": "string",
+                    "description": "Optional partial or full display name of the application to filter history. Leave empty for recent scans across all apps."
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of historical scan records to return (1 to 50). Default is 10."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Historical risk scan records or NOT_FOUND status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
