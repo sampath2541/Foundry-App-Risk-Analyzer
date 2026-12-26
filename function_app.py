@@ -7,6 +7,10 @@ from azure.identity import DefaultAzureCredential
 import struct
 import pyodbc
 
+import uuid
+from datetime import datetime, timezone
+from azure.servicebus import ServiceBusClient, ServiceBusMessage
+
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 def get_graph_headers():
@@ -358,3 +362,76 @@ def get_risk_history(req: func.HttpRequest) -> func.HttpResponse:
             mimetype="application/json",
             status_code=500
         )
+    
+#Azure Service Bus configuration
+
+SB_NAMESPACE = "foundry-risk-sb-2026.servicebus.windows.net"
+SB_QUEUE_NAME = "risk-scan-jobs"
+
+@app.route(route="QueueTenantScan", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
+def queue_tenant_scan(req: func.HttpRequest) -> func.HttpResponse:
+    logging.info("QueueTenantScan triggered.")
+    try:
+        body = req.get_json() if req.get_body() else {}
+    except ValueError:
+        body = {}
+
+    job_id = str(uuid.uuid4())
+    app_name = (body.get("appName") or "").strip()
+
+    payload = {
+        "jobId": job_id,
+        "appName": app_name,
+        "requestedAtUtc": datetime.now(timezone.utc).isoformat()
+    }
+
+    try:
+        credential = DefaultAzureCredential()
+        with ServiceBusClient(fully_qualified_namespace=SB_NAMESPACE, credential=credential) as sb_client:
+            with sb_client.get_queue_sender(queue_name=SB_QUEUE_NAME) as sender:
+                sender.send_messages(ServiceBusMessage(json.dumps(payload), message_id=job_id))
+
+        return func.HttpResponse(
+            json.dumps({
+                "status": "QUEUED",
+                "jobId": job_id,
+                "queue": SB_QUEUE_NAME,
+                "message": "Tenant risk scan has been queued for background processing."
+            }),
+            mimetype="application/json",
+            status_code=202
+        )
+    except Exception as e:
+        logging.error(f"Failed to enqueue scan job {job_id}: {e}")
+        return func.HttpResponse(
+            json.dumps({"status": "ERROR", "message": "Failed to queue scan job."}),
+            mimetype="application/json",
+            status_code=500
+        )
+
+
+@app.service_bus_queue_trigger(
+    arg_name="msg",
+    queue_name="risk-scan-jobs",
+    connection="ServiceBusConnection"
+)
+def process_risk_scan(msg: func.ServiceBusMessage) -> None:
+    raw = msg.get_body().decode("utf-8")
+    job = json.loads(raw)
+    job_id = job.get("jobId", "unknown")
+    app_name = job.get("appName", "")
+    logging.info(f"ProcessRiskScan started for jobId={job_id}, appName='{app_name}'")
+
+    headers = get_graph_headers()
+    url = "https://graph.microsoft.com/v1.0/applications?$select=id,appId,displayName,signInAudience,passwordCredentials,keyCredentials"
+    resp = requests.get(url, headers=headers, timeout=30)
+    resp.raise_for_status()
+    apps = resp.json().get("value", [])
+
+    if app_name:
+        apps = [a for a in apps if app_name.lower() in (a.get("displayName") or "").lower()]
+
+    results = [evaluate_app_risk(a, headers) for a in apps]
+    log_risk_scan(results)
+    log_to_sql(results)
+    logging.info(f"ProcessRiskScan completed jobId={job_id}: processed {len(results)} apps.")
