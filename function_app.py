@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from azure.identity import DefaultAzureCredential
 import struct
 import pyodbc
+import os
 
 import uuid
 from datetime import datetime, timezone
@@ -364,7 +365,6 @@ def get_risk_history(req: func.HttpRequest) -> func.HttpResponse:
         )
     
 #Azure Service Bus configuration
-
 SB_NAMESPACE = "foundry-risk-sb-2026.servicebus.windows.net"
 SB_QUEUE_NAME = "risk-scan-jobs"
 
@@ -434,4 +434,34 @@ def process_risk_scan(msg: func.ServiceBusMessage) -> None:
     results = [evaluate_app_risk(a, headers) for a in apps]
     log_risk_scan(results)
     log_to_sql(results)
+    send_high_risk_alert(job_id, results)
     logging.info(f"ProcessRiskScan completed jobId={job_id}: processed {len(results)} apps.")
+
+
+def send_high_risk_alert(job_id: str, results: list):
+    alert_url = os.environ.get("LOGIC_APP_ALERT_URL")
+    if not alert_url:
+        return
+
+    high_risk = [r for r in results if r.get("riskLevel") in ("CRITICAL", "HIGH")]
+    if not high_risk:
+        return
+
+    lines = []
+    for r in high_risk:
+        findings_str = "; ".join(r.get("findings", [])) or "No details"
+        lines.append(f"- {r['displayName']} [{r['riskLevel']} / Score {r['riskScore']}]: {findings_str}")
+
+    payload = {
+        "jobId": job_id,
+        "scannedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "highRiskCount": len(high_risk),
+        "summaryText": "\n".join(lines)
+    }
+
+    try:
+        resp = requests.post(alert_url, json=payload, timeout=15)
+        resp.raise_for_status()
+        logging.info(f"Logic App alert sent for jobId={job_id} ({len(high_risk)} apps).")
+    except Exception as e:
+        logging.warning(f"Failed to send Logic App alert for jobId={job_id}: {e}")
